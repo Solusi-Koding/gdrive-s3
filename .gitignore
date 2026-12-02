@@ -1,0 +1,10 @@
+/backend/target
+/backend/data
+/data
+.env
+node_modules
+/frontend/build
+/frontend/.svelte-kit
+.DS_Store
+/.dev
+/.playwright-mcp

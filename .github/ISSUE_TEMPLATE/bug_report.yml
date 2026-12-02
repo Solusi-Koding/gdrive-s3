@@ -1,0 +1,45 @@
+name: Bug report
+description: Report something that does not work as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `aws --endpoint-url ... s3 cp ...`
+        2. ...
+        3. See error ...
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Area
+      options:
+        - S3 API / client compatibility
+        - Google Drive accounts / OAuth
+        - Console
+        - Deploy / setup
+        - Other
+  - type: input
+    id: client
+    attributes:
+      label: S3 client and version
+      placeholder: aws-cli 2.22, rclone 1.69, boto3 1.35
+  - type: input
+    id: version
+    attributes:
+      label: gdrive-s3 version or commit
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Server logs help a lot. Remove access keys, tokens, and email addresses first.

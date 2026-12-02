@@ -1,0 +1,59 @@
+# Getting started
+
+How to run gdrive-s3 on your own machine.
+
+## Requirements
+
+- Rust (stable, edition 2024)
+- Node.js 22.17+ and pnpm
+
+## Setup
+
+```sh
+cp .env.example backend/.env
+
+cd frontend && pnpm install && pnpm build && cd ..
+cd backend && cargo run --release
+```
+
+Set at least `ADMIN_PASSWORD` and `APP_SECRET` in `backend/.env`. A good secret is the output of `openssl rand -hex 32`. Keep `APP_SECRET` stable: it signs console sessions and OAuth state.
+
+The S3 API listens on `S3_LISTEN` (default `0.0.0.0:9000`) and the console on `ADMIN_LISTEN` (default `0.0.0.0:9001`). Sign in at http://localhost:9001 with `ADMIN_EMAIL` / `ADMIN_PASSWORD`.
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ADMIN_EMAIL` | `admin@gdrive-s3.local` | Platform admin, seeded on startup |
+| `ADMIN_PASSWORD` | required | Platform admin password |
+| `APP_SECRET` | required | Signs sessions and OAuth state |
+| `S3_LISTEN` / `ADMIN_LISTEN` | `0.0.0.0:9000` / `0.0.0.0:9001` | Listen addresses |
+| `PUBLIC_URL` | `http://localhost:9001` | Public console URL, used for the OAuth redirect URI |
+| `S3_PUBLIC_URL` | `http://localhost:9000` | Public S3 endpoint shown in the console |
+| `S3_REGION` | `us-east-1` | Region clients must sign with |
+| `S3_DOMAIN` | unset | Enables virtual-host style (`bucket.s3.example.com`) |
+| `DATABASE_URL` | `sqlite://data/gdrive-s3.db` | SQLite database |
+| `FRONTEND_DIR` | `../frontend/build` | Built console served by the backend |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | unset | OAuth client; can also be set in the console |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | unset | Root access key, created or updated on startup |
+| `ALLOW_REGISTRATION` | `true` | Set to `false` to stop new sign-ups on the console |
+| `LOCAL_STORE_DIR` | unset | Enables local test accounts for the platform admin (development only) |
+
+## Trying it without Google
+
+Set `LOCAL_STORE_DIR=data/local-store`, sign in as the platform admin, and add **local test accounts** on the Drive accounts page. They behave like Drive accounts with a fixed quota but keep chunks on local disk, which makes it easy to watch pooling and cross-account splitting with small quotas.
+
+## Frontend development
+
+Run `pnpm dev` in `frontend/`. It proxies `/api` to `BACKEND_URL` (default http://127.0.0.1:9001), so keep the backend running.
+
+The privacy page (`/privacy`, useful for Google's consent screen) shows a contact address when the console is built with `VITE_CONTACT_EMAIL=you@example.com`, for example in `frontend/.env`.
+
+## Tests
+
+```sh
+cd backend && cargo test
+cd frontend && pnpm check
+```
+
+The backend tests include the SigV4 vectors from the AWS documentation and the `aws-chunked` decoder.

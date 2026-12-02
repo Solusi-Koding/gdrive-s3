@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/Solusi-Koding/gdrive-s3/security/advisories/new
+    about: Security issues are reported privately, not through public issues.
+  - name: Contact via WhatsApp
+    url: https://wa.me/6285777775477
+    about: Questions, help, or a custom setup.
