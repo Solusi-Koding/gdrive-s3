@@ -26,7 +26,10 @@ const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v3/userinfo";
 const FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
 const UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3/files";
 const ABOUT_URL: &str = "https://www.googleapis.com/drive/v3/about";
+const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const SCOPES: &str = "openid email https://www.googleapis.com/auth/drive.file";
+// Only for calls without file contents; transfers may legitimately run for hours.
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 pub const ROOT_FOLDER_NAME: &str = "gdrive-s3";
 
 #[derive(Clone, Debug, sqlx::FromRow)]
@@ -90,6 +93,7 @@ struct TokenResponse {
     access_token: String,
     expires_in: Option<u64>,
     refresh_token: Option<String>,
+    scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -124,10 +128,14 @@ fn is_retryable(err: &anyhow::Error) -> bool {
         Some(e) => {
             e.status == 429
                 || e.status >= 500
-                || (e.status == 403 && e.body.contains("RateLimitExceeded"))
+                || (e.status == 403 && e.body.to_ascii_lowercase().contains("ratelimitexceeded"))
         }
         None => err.downcast_ref::<reqwest::Error>().is_some(),
     }
+}
+
+fn grants_drive(scope: Option<&str>) -> bool {
+    scope.is_none_or(|s| s.split_whitespace().any(|s| s == DRIVE_SCOPE))
 }
 
 fn is_unauthorized(err: &anyhow::Error) -> bool {
@@ -205,9 +213,16 @@ impl Drive {
                 ("redirect_uri", redirect_uri),
                 ("grant_type", "authorization_code"),
             ])
+            .timeout(CALL_TIMEOUT)
             .send()
             .await?;
         let token: TokenResponse = check(resp).await?.json().await?;
+        // Google's consent screen lets people leave the Drive box unticked.
+        if !grants_drive(token.scope.as_deref()) {
+            bail!(
+                "Google Drive access was not granted. Connect again and tick the Google Drive checkbox on Google's consent screen"
+            );
+        }
         let refresh_token = token.refresh_token.ok_or_else(|| {
             anyhow!("Google did not return a refresh token; revoke the app access and try again")
         })?;
@@ -219,6 +234,7 @@ impl Drive {
         let resp = self
             .http
             .get(USERINFO_URL)
+            .timeout(CALL_TIMEOUT)
             .bearer_auth(&token.access_token)
             .send()
             .await?;
@@ -259,6 +275,7 @@ impl Drive {
                 ("refresh_token", account.refresh_token.as_str()),
                 ("grant_type", "refresh_token"),
             ])
+            .timeout(CALL_TIMEOUT)
             .send()
             .await?;
         let token: TokenResponse = check(resp)
@@ -290,8 +307,11 @@ impl Drive {
         let mut delay = Duration::from_millis(500);
         let mut attempt = 0;
         loop {
-            let token = self.access_token(account).await?;
-            match f(token).await {
+            let result = match self.access_token(account).await {
+                Ok(token) => f(token).await,
+                Err(e) => Err(e),
+            };
+            match result {
                 Ok(v) => return Ok(v),
                 Err(e) if attempt < 5 && is_unauthorized(&e) => self.forget_token(account).await,
                 Err(e) if attempt < 5 && is_retryable(&e) => {
@@ -329,6 +349,7 @@ impl Drive {
             let resp = self
                 .http
                 .post(FILES_URL)
+                .timeout(CALL_TIMEOUT)
                 .bearer_auth(token)
                 .query(&[("fields", "id")])
                 .json(&json!({ "name": ROOT_FOLDER_NAME, "mimeType": "application/vnd.google-apps.folder" }))
@@ -373,6 +394,7 @@ impl Drive {
                 let resp = self
                     .http
                     .get(ABOUT_URL)
+                    .timeout(CALL_TIMEOUT)
                     .bearer_auth(token)
                     .query(&[("fields", "storageQuota")])
                     .send()
@@ -438,6 +460,7 @@ impl Drive {
                     let resp = self
                         .http
                         .post(UPLOAD_URL)
+                        .timeout(CALL_TIMEOUT)
                         .bearer_auth(token)
                         .query(&[("uploadType", "resumable"), ("fields", "id,size")])
                         .header("X-Upload-Content-Type", "application/octet-stream")
@@ -527,6 +550,7 @@ impl Drive {
                 let resp = self
                     .http
                     .delete(format!("{FILES_URL}/{file_id}"))
+                    .timeout(CALL_TIMEOUT)
                     .bearer_auth(token)
                     .send()
                     .await?;
@@ -575,5 +599,29 @@ impl Drive {
             }
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_both_spellings_of_the_rate_limit_reason() {
+        let err = |status, body: &str| {
+            anyhow::Error::from(DriveError {
+                status,
+                body: body.into(),
+            })
+        };
+        assert!(is_retryable(&err(403, r#""reason": "rateLimitExceeded""#)));
+        assert!(is_retryable(&err(403, r#""reason": "userRateLimitExceeded""#)));
+        assert!(!is_retryable(&err(403, r#""reason": "insufficientPermissions""#)));
+    }
+
+    #[test]
+    fn detects_a_consent_without_drive_access() {
+        assert!(grants_drive(Some(SCOPES)));
+        assert!(!grants_drive(Some("openid https://www.googleapis.com/auth/userinfo.email")));
     }
 }

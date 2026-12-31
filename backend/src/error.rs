@@ -54,6 +54,13 @@ impl S3Error {
             "The request signature we calculated does not match the signature you provided.",
         )
     }
+    pub fn precondition_failed() -> Self {
+        Self::new(
+            StatusCode::PRECONDITION_FAILED,
+            "PreconditionFailed",
+            "At least one of the pre-conditions you specified did not hold",
+        )
+    }
     pub fn invalid_argument(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "InvalidArgument", msg)
     }

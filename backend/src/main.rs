@@ -15,7 +15,7 @@ use std::{net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
 use axum::{
     Router,
     extract::DefaultBodyLimit,
-    http::{HeaderValue, header},
+    http::{HeaderName, HeaderValue, header},
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use tower_http::{
@@ -115,6 +115,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(async move {
         loop {
             refresher.refresh_all_quotas().await;
+            refresher.abort_idle_uploads().await;
             tokio::time::sleep(Duration::from_secs(600)).await;
         }
     });
@@ -137,6 +138,12 @@ async fn main() -> anyhow::Result<()> {
                 .allow_headers(Any)
                 .expose_headers([header::ETAG, header::CONTENT_LENGTH, header::CONTENT_RANGE]),
         )
+        // CDNs cache by file extension; a cached presigned GET would outlive its expiry and
+        // keep serving replaced or deleted objects.
+        .layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("cdn-cache-control"),
+            HeaderValue::from_static("no-store"),
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state.clone());
 

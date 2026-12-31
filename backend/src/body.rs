@@ -141,6 +141,10 @@ pub fn hashing(
             Err(io_err("request body is shorter than Content-Length"))?;
         }
         if expected_len == 0 {
+            if let (Some(sha), Some(expected)) = (sha.take(), expected_sha256.as_ref())
+                && hex::encode(sha2::Digest::finalize(sha)) != *expected {
+                    Err(io_err("XAmzContentSHA256Mismatch"))?;
+                }
             let mut d = sink.lock().unwrap();
             d.md5 = hex::encode(md5.finalize());
         }
@@ -246,6 +250,9 @@ mod tests {
         let body: ByteStream =
             Box::pin(futures::stream::iter(vec![Ok(Bytes::from_static(b"abc"))]));
         let (s, _) = hashing(body, 3, Some("00".into()));
+        assert!(s.try_collect::<Vec<_>>().await.is_err());
+
+        let (s, _) = hashing(Box::pin(futures::stream::empty()), 0, Some("00".into()));
         assert!(s.try_collect::<Vec<_>>().await.is_err());
     }
 }

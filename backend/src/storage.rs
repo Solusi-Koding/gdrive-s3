@@ -5,7 +5,7 @@ use std::{
 
 use axum::http::StatusCode;
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -22,6 +22,8 @@ const ACCOUNT_MARGIN: i64 = 16 * 1024 * 1024;
 
 const GC_GRACE_SECS: i64 = 3600;
 const GC_RETRY_SECS: i64 = 600;
+/// Multipart uploads without a new part for this long are treated as abandoned.
+const UPLOAD_IDLE_SECS: i64 = 7 * 24 * 3600;
 
 #[derive(Clone, Debug, sqlx::FromRow, Serialize)]
 pub struct ObjectMeta {
@@ -92,6 +94,8 @@ pub struct Listing {
 pub struct NewObject {
     pub content_type: String,
     pub metadata: BTreeMap<String, String>,
+    /// `If-None-Match: *`: fail instead of replacing an existing object.
+    pub only_if_absent: bool,
 }
 
 pub struct Storage {
@@ -219,7 +223,8 @@ impl Storage {
             })
             .filter(|(_, avail)| *avail > 0)
             .collect();
-        candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
+        // An account whose last check failed (say, revoked access) is only used when nothing else fits.
+        candidates.sort_by_key(|(a, avail)| (a.last_error.is_some(), std::cmp::Reverse(*avail)));
 
         let mut plan = Vec::new();
         let mut remaining = size;
@@ -258,7 +263,10 @@ impl Storage {
     ) -> S3Result<(Vec<Chunk>, String)> {
         let (stream, digests) = body::hashing(body, size, expected_sha256);
         if size == 0 {
-            let _: Vec<_> = stream.collect().await;
+            stream
+                .try_for_each(|_| async { Ok(()) })
+                .await
+                .map_err(|e| map_body_error(e.into()))?;
             let md5 = digests.lock().unwrap().md5.clone();
             return Ok((Vec::new(), md5));
         }
@@ -420,6 +428,48 @@ impl Storage {
                 tracing::warn!("chunk gc update failed: {e:#}");
             }
         }
+    }
+
+    /// Discards uploads nobody finished, such as a browser tab closed halfway; their parts are
+    /// invisible in listings but take up Drive space.
+    pub async fn abort_idle_uploads(&self) {
+        let idle: Vec<(String, String, String)> = match sqlx::query_as(
+            "SELECT u.user_id, u.bucket, u.upload_id FROM multipart_uploads u
+             WHERE MAX(u.created_at, COALESCE((SELECT MAX(p.created_at) FROM multipart_parts p WHERE p.upload_id = u.upload_id), 0)) < ?",
+        )
+        .bind(now() - UPLOAD_IDLE_SECS)
+        .fetch_all(&self.db)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!("idle upload query failed: {e:#}");
+                return;
+            }
+        };
+        for (user_id, bucket, upload_id) in idle {
+            match self.abort_upload(&user_id, &bucket, &upload_id).await {
+                Ok(()) => tracing::info!(%bucket, "discarded an abandoned multipart upload"),
+                Err(e) => tracing::warn!(%bucket, "discarding an abandoned upload failed: {e}"),
+            }
+        }
+    }
+
+    /// Removes the queued files of an account that is being disconnected, while its token is still known.
+    pub async fn drain_account_gc(self: &Arc<Self>, account: Account) -> S3Result<()> {
+        let chunks: Vec<Chunk> = sqlx::query_as(
+            "DELETE FROM chunk_gc WHERE account_id = ? RETURNING size, account_id, file_id",
+        )
+        .bind(&account.id)
+        .fetch_all(&self.db)
+        .await?;
+        let this = self.clone();
+        tokio::spawn(async move {
+            for chunk in &chunks {
+                this.delete_chunk(&account, chunk).await;
+            }
+        });
+        Ok(())
     }
 
     pub async fn list_buckets(&self, user_id: &str) -> S3Result<Vec<Bucket>> {
@@ -632,6 +682,9 @@ impl Storage {
                 .fetch_optional(&mut *tx)
                 .await?;
         if let Some((old_id,)) = &old {
+            if new.only_if_absent {
+                return Err(S3Error::precondition_failed());
+            }
             let old_chunks = sqlx::query_as::<_, Chunk>(
                 "SELECT size, account_id, file_id FROM chunks WHERE object_id = ?",
             )
@@ -692,6 +745,10 @@ impl Storage {
     ) -> S3Result<ObjectMeta> {
         self.require_bucket(user_id, bucket).await?;
         validate_key(key)?;
+        // Checked again when the object is committed; this only spares a pointless upload.
+        if new.only_if_absent && self.head_object(bucket, key).await.is_ok() {
+            return Err(S3Error::precondition_failed());
+        }
         let label = format!("{bucket}/{key}");
         let (chunks, md5) = self
             .write_chunks(user_id, &label, size, body, expected_sha256)
@@ -955,7 +1012,13 @@ impl Storage {
             .bind(serde_json::to_string(&chunks).unwrap())
             .bind(now())
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(|e| match &e {
+                sqlx::Error::Database(d) if d.is_foreign_key_violation() => {
+                    S3Error::no_such_upload()
+                }
+                _ => e.into(),
+            })?;
             tx.commit().await?;
             Ok(old)
         }
@@ -998,6 +1061,7 @@ impl Storage {
         self: &Arc<Self>,
         upload: &Upload,
         requested: &[(i64, String)],
+        only_if_absent: bool,
     ) -> S3Result<ObjectMeta> {
         if requested.is_empty() {
             return Err(S3Error::new(
@@ -1055,6 +1119,7 @@ impl Storage {
         let new = NewObject {
             content_type: upload.content_type.clone(),
             metadata: serde_json::from_str(&upload.metadata).unwrap_or_default(),
+            only_if_absent,
         };
         sqlx::query("DELETE FROM multipart_uploads WHERE upload_id = ?")
             .bind(&upload.upload_id)
@@ -1258,6 +1323,7 @@ mod tests {
         NewObject {
             content_type: "text/plain".into(),
             metadata: BTreeMap::new(),
+            only_if_absent: false,
         }
     }
 
@@ -1305,6 +1371,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conditional_put_never_replaces_an_object() {
+        let (storage, dir) = setup_test_storage().await;
+        seed_user_with_local_account(&storage, "alice", "alice@example.com").await;
+        storage.create_bucket("alice", "bkt").await.unwrap();
+        let once = || NewObject {
+            only_if_absent: true,
+            ..plain()
+        };
+        let put = |data, new| storage.put_object("alice", "bkt", "k", 3, body(data), None, new);
+        put(b"one", once()).await.unwrap();
+        let err = put(b"two", once()).await.unwrap_err();
+        assert_eq!(err.code, "PreconditionFailed");
+        let id = storage.create_upload("alice", "bkt", "k", plain()).await.unwrap();
+        let upload = storage.get_upload("alice", "bkt", "k", &id).await.unwrap();
+        let e1 = storage.upload_part(&upload, 1, 3, body(b"abc"), None).await.unwrap();
+        let err = storage.complete_upload(&upload, &[(1, e1)], true).await.unwrap_err();
+        assert_eq!(err.code, "PreconditionFailed");
+        assert_eq!(
+            storage.head_object("bkt", "k").await.unwrap().etag,
+            "f97c5d29941bfb1b2fdab0874906ab82"
+        );
+        put(b"two", plain()).await.unwrap();
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn only_idle_uploads_are_discarded() {
+        let (storage, dir) = setup_test_storage().await;
+        seed_user_with_local_account(&storage, "alice", "alice@example.com").await;
+        storage.create_bucket("alice", "bkt").await.unwrap();
+        let mut ids = Vec::new();
+        for key in ["idle", "active", "fresh"] {
+            let id = storage.create_upload("alice", "bkt", key, plain()).await.unwrap();
+            let upload = storage.get_upload("alice", "bkt", key, &id).await.unwrap();
+            storage.upload_part(&upload, 1, 3, body(b"abc"), None).await.unwrap();
+            ids.push(id);
+        }
+        // "active" started long ago but got a part just now.
+        sqlx::query("UPDATE multipart_uploads SET created_at = 0 WHERE key != 'fresh'")
+            .execute(&storage.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE multipart_parts SET created_at = 0 WHERE upload_id = ?")
+            .bind(&ids[0])
+            .execute(&storage.db)
+            .await
+            .unwrap();
+        storage.abort_idle_uploads().await;
+        let left: Vec<String> = storage
+            .list_uploads("alice", "bkt")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|u| u.key)
+            .collect();
+        assert_eq!(left, ["active", "fresh"]);
+        assert_eq!(storage.stored_on_account("acc-alice").await.unwrap().1, 6);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn accounts_with_errors_are_used_last() {
+        let (storage, dir) = setup_test_storage().await;
+        seed_user_with_local_account(&storage, "alice", "alice@example.com").await;
+        let good = storage.accounts().await.unwrap().remove(0);
+        let broken = Account {
+            id: "broken".into(),
+            quota_total: Some(good.quota_total.unwrap() * 2),
+            last_error: Some("invalid_grant".into()),
+            ..good.clone()
+        };
+        let (_r, plan) = storage.allocate(vec![broken, good.clone()], 10).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].0.id, good.id);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn completed_upload_rejects_late_parts_and_second_complete() {
         let (storage, dir) = setup_test_storage().await;
         seed_user_with_local_account(&storage, "alice", "alice@example.com").await;
@@ -1314,13 +1461,16 @@ mod tests {
         let e1 = storage.upload_part(&upload, 1, 3, body(b"abc"), None).await.unwrap();
         let e2 = storage.upload_part(&upload, 2, 3, body(b"def"), None).await.unwrap();
         let parts = vec![(1, e1), (2, e2)];
-        let meta = storage.complete_upload(&upload, &parts).await.unwrap();
+        let meta = storage.complete_upload(&upload, &parts, false).await.unwrap();
         assert_eq!(meta.etag, multipart_etag(&parts));
         assert_eq!(meta.size, 6);
 
-        let again = storage.complete_upload(&upload, &parts).await.unwrap_err();
+        let again = storage.complete_upload(&upload, &parts, false).await.unwrap_err();
         assert_eq!(again.code, "NoSuchUpload");
-        assert!(storage.upload_part(&upload, 3, 3, body(b"ghi"), None).await.is_err());
+        assert_eq!(
+            storage.upload_part(&upload, 3, 3, body(b"ghi"), None).await.unwrap_err().code,
+            "NoSuchUpload"
+        );
         assert_eq!(
             storage.abort_upload("alice", "bkt", &id).await.unwrap_err().code,
             "NoSuchUpload"
@@ -1355,7 +1505,7 @@ mod tests {
             .unwrap();
         storage.create_bucket("bob", "bkt").await.unwrap();
 
-        let err = storage.complete_upload(&upload, &[(1, e1)]).await.unwrap_err();
+        let err = storage.complete_upload(&upload, &[(1, e1)], false).await.unwrap_err();
         assert_eq!(err.code, "NoSuchBucket");
         let listing = storage.list_objects("bob", "bkt", "", None, None, 10).await.unwrap();
         assert!(listing.objects.is_empty());
@@ -1400,6 +1550,7 @@ mod tests {
                 NewObject {
                     content_type: "text/plain".into(),
                     metadata: BTreeMap::new(),
+                    only_if_absent: false,
                 },
             )
             .await

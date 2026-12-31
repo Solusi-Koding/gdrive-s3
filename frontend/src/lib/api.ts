@@ -71,34 +71,125 @@ export const api = {
 	del: <T = void>(path: string) => request<T>('DELETE', path)
 };
 
+// Cloudflare rejects request bodies over 100 MB, so larger files are sent in parts.
+const PART_SIZE = 32 * 1024 * 1024;
+const MAX_PARTS = 10000;
+const PARALLEL_PARTS = 3;
+const PART_ATTEMPTS = 5;
+
+function send<T>(
+	method: string,
+	path: string,
+	body: Blob,
+	contentType: string,
+	signal: AbortSignal,
+	onProgress: (loaded: number) => void
+): Promise<T> {
+	return new Promise<T>((resolve, reject) => {
+		if (signal.aborted) return reject(new ApiError(0, 'Upload cancelled'));
+		const xhr = new XMLHttpRequest();
+		const cancel = () => xhr.abort();
+		signal.addEventListener('abort', cancel);
+		xhr.open(method, `/api${path}`);
+		const token = getToken();
+		if (token) xhr.setRequestHeader('authorization', `Bearer ${token}`);
+		xhr.setRequestHeader('content-type', contentType);
+		xhr.upload.onprogress = (e) => onProgress(e.loaded);
+		xhr.onload = () => {
+			let data: { error?: string } | undefined;
+			try {
+				data = JSON.parse(xhr.responseText);
+			} catch {
+				// non-JSON error body
+			}
+			if (xhr.status >= 200 && xhr.status < 300) return resolve(data as T);
+			reject(new ApiError(xhr.status, data?.error ?? `${xhr.status} ${xhr.statusText}`));
+		};
+		xhr.onerror = () => reject(new ApiError(0, 'Network error during upload'));
+		xhr.onabort = () => reject(new ApiError(0, 'Upload cancelled'));
+		xhr.onloadend = () => signal.removeEventListener('abort', cancel);
+		xhr.send(body);
+	});
+}
+
+async function uploadInParts(
+	bucket: string,
+	key: string,
+	file: File,
+	ctrl: AbortController,
+	onProgress: (fraction: number) => void
+) {
+	const base = `/buckets/${encodeURIComponent(bucket)}/uploads`;
+	const { upload_id } = await api.post<{ upload_id: string }>(base, { key, content_type: file.type });
+	const path = `${base}/${upload_id}`;
+	const partSize = Math.max(PART_SIZE, Math.ceil(file.size / MAX_PARTS));
+	const count = Math.ceil(file.size / partSize);
+	const etags = new Array<string>(count);
+	const loaded = new Array<number>(count).fill(0);
+	const report = (i: number, n: number) => {
+		loaded[i] = n;
+		onProgress(loaded.reduce((a, b) => a + b, 0) / file.size);
+	};
+
+	async function sendPart(i: number) {
+		const blob = file.slice(i * partSize, (i + 1) * partSize);
+		for (let attempt = 1; ; attempt++) {
+			try {
+				const res = await send<{ etag: string }>(
+					'PUT',
+					`${path}?key=${encodeURIComponent(key)}&part=${i + 1}`,
+					blob,
+					'application/octet-stream',
+					ctrl.signal,
+					(n) => report(i, Math.min(n, blob.size))
+				);
+				etags[i] = res.etag;
+				return report(i, blob.size);
+			} catch (e) {
+				const status = (e as ApiError).status;
+				const temporary = status === 0 || status === 429 || status >= 500;
+				if (ctrl.signal.aborted || !temporary || attempt === PART_ATTEMPTS) throw e;
+				report(i, 0);
+				await new Promise((r) => setTimeout(r, 1000 * 2 ** (attempt - 1)));
+			}
+		}
+	}
+
+	let next = 0;
+	const worker = async () => {
+		while (next < count) await sendPart(next++);
+	};
+	try {
+		await Promise.all(Array.from({ length: Math.min(PARALLEL_PARTS, count) }, worker));
+		if (ctrl.signal.aborted) throw new ApiError(0, 'Upload cancelled');
+		await api.post(path, { key, etags });
+	} catch (e) {
+		ctrl.abort();
+		// The server also discards uploads that stay unfinished, so a failure here is harmless.
+		await api.del(path).catch(() => {});
+		throw e;
+	}
+}
+
 export function uploadFile(
 	bucket: string,
 	key: string,
 	file: File,
 	onProgress: (fraction: number) => void
 ): { promise: Promise<void>; abort: () => void } {
-	const xhr = new XMLHttpRequest();
-	const promise = new Promise<void>((resolve, reject) => {
-		xhr.open('POST', `/api/buckets/${encodeURIComponent(bucket)}/objects?key=${encodeURIComponent(key)}`);
-		const token = getToken();
-		if (token) xhr.setRequestHeader('authorization', `Bearer ${token}`);
-		xhr.setRequestHeader('content-type', file.type || 'application/octet-stream');
-		xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
-		xhr.onload = () => {
-			if (xhr.status >= 200 && xhr.status < 300) return resolve();
-			let message = `${xhr.status} ${xhr.statusText}`;
-			try {
-				message = JSON.parse(xhr.responseText).error ?? message;
-			} catch {
-				// keep status text
-			}
-			reject(new ApiError(xhr.status, message));
-		};
-		xhr.onerror = () => reject(new ApiError(0, 'Network error during upload'));
-		xhr.onabort = () => reject(new ApiError(0, 'Upload cancelled'));
-		xhr.send(file);
-	});
-	return { promise, abort: () => xhr.abort() };
+	const ctrl = new AbortController();
+	const promise =
+		file.size > PART_SIZE
+			? uploadInParts(bucket, key, file, ctrl, onProgress)
+			: send<void>(
+					'POST',
+					`/buckets/${encodeURIComponent(bucket)}/objects?key=${encodeURIComponent(key)}`,
+					file,
+					file.type || 'application/octet-stream',
+					ctrl.signal,
+					(n) => file.size && onProgress(Math.min(1, n / file.size))
+				);
+	return { promise, abort: () => ctrl.abort() };
 }
 
 export type User = {

@@ -6,8 +6,10 @@
 |---|---|
 | Buckets | ListBuckets, CreateBucket, DeleteBucket, HeadBucket, GetBucketLocation, GetBucketVersioning (always unversioned) |
 | Listing | ListObjects v1 and v2 (prefix, delimiter, pagination, `encoding-type=url`) |
-| Objects | PutObject, GetObject (Range, conditional headers, `response-*` overrides), HeadObject, DeleteObject, DeleteObjects, CopyObject |
+| Objects | PutObject, GetObject (Range, conditional headers, `response-*` overrides), conditional writes with `If-None-Match: *`, HeadObject, DeleteObject, DeleteObjects, CopyObject |
 | Multipart | CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload, ListParts, ListMultipartUploads |
+
+Multipart uploads that receive no new part for 7 days are discarded.
 
 Not implemented: versioning, ACLs and bucket policies, object lock, lifecycle rules, UploadPartCopy, server-side encryption.
 
@@ -40,6 +42,8 @@ access_key_id = <ACCESS_KEY>
 secret_access_key = <SECRET_KEY>
 region = us-east-1
 force_path_style = true
+# Needed behind Cloudflare, which rejects request bodies over 100 MB
+upload_cutoff = 50M
 ```
 
 restic:
