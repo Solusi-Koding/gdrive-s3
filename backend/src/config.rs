@@ -1,5 +1,7 @@
 use std::{env, path::PathBuf};
 
+use crate::limit::Cidr;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub s3_listen: String,
@@ -19,6 +21,7 @@ pub struct Config {
     pub root_access_key: Option<String>,
     pub root_secret_key: Option<String>,
     pub allow_registration: bool,
+    pub trusted_proxies: Vec<Cidr>,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -58,6 +61,16 @@ impl Config {
                 .to_ascii_lowercase(),
             admin_password,
             app_secret,
+            trusted_proxies: var("TRUSTED_PROXIES")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|v| {
+                    v.parse()
+                        .map_err(|e| anyhow::anyhow!("TRUSTED_PROXIES: {v} is not a network: {e}"))
+                })
+                .collect::<anyhow::Result<_>>()?,
             region: var("S3_REGION").unwrap_or_else(|| "us-east-1".into()),
             s3_domain: var("S3_DOMAIN"),
             frontend_dir: var("FRONTEND_DIR")

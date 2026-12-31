@@ -32,6 +32,21 @@ const STORED_HEADERS: [&str; 5] = [
     "expires",
 ];
 
+/// Object sub-resources that aren't implemented. They must be refused: falling through would
+/// treat `PUT ?retention` as an upload and `DELETE ?tagging` as deleting the object.
+const UNSUPPORTED_SUBRESOURCES: [&str; 10] = [
+    "acl",
+    "annotation",
+    "attributes",
+    "encryption",
+    "legal-hold",
+    "renameObject",
+    "restore",
+    "retention",
+    "select",
+    "torrent",
+];
+
 struct Ctx {
     user_id: String,
     user_email: String,
@@ -120,6 +135,10 @@ impl Ctx {
         Ok(buf)
     }
 
+    fn only_if_absent(&self) -> bool {
+        self.header("if-none-match").is_some_and(|v| v.trim() == "*")
+    }
+
     fn new_object(&self) -> NewObject {
         let content_type = self
             .header("content-type")
@@ -152,6 +171,7 @@ impl Ctx {
         NewObject {
             content_type,
             metadata,
+            only_if_absent: self.only_if_absent(),
         }
     }
 }
@@ -236,7 +256,9 @@ pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
         let (parts, body) = req.into_parts();
         let (user_id, user_email, payload, chunk_signer) = authenticate(&state, &parts).await?;
         let (bucket, key) = split_target(&state, &parts.headers, &path);
-        let query = sigv4::parse_query(parts.uri.query().unwrap_or(""));
+        // Signature parameters and the SDKs' operation hint don't select a sub-resource.
+        let mut query = sigv4::parse_query(parts.uri.query().unwrap_or(""));
+        query.retain(|(k, _)| k != "x-id" && !k.to_ascii_lowercase().starts_with("x-amz-"));
         let ctx = Ctx {
             user_id,
             user_email,
@@ -299,9 +321,17 @@ async fn dispatch(state: &AppState, mut ctx: Ctx) -> S3Result<Response> {
         Method::PUT if ctx.header("x-amz-copy-source").is_some() => {
             copy_object(state, &ctx, &bucket, &key).await
         }
+        // Accepted and ignored, because sync tools send them after every upload.
         Method::PUT if ctx.has("tagging") || ctx.has("acl") => {
             storage.require_bucket(&ctx.user_id, &bucket).await?;
             Ok(StatusCode::OK.into_response())
+        }
+        Method::DELETE if ctx.has("tagging") => {
+            storage.require_bucket(&ctx.user_id, &bucket).await?;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        _ if UNSUPPORTED_SUBRESOURCES.iter().any(|s| ctx.has(s)) => {
+            Err(S3Error::not_implemented())
         }
         Method::PUT => {
             let new = ctx.new_object();
@@ -640,20 +670,12 @@ fn check_conditions(meta: &ObjectMeta, ctx: &Ctx) -> S3Result<Option<Response>> 
     };
     if let Some(v) = ctx.header("if-match") {
         if !matches(v) {
-            return Err(S3Error::new(
-                StatusCode::PRECONDITION_FAILED,
-                "PreconditionFailed",
-                "At least one of the pre-conditions you specified did not hold",
-            ));
+            return Err(S3Error::precondition_failed());
         }
     } else if let Some(ts) = ctx.header("if-unmodified-since").and_then(parse_http_date)
         && meta.last_modified > ts
     {
-        return Err(S3Error::new(
-            StatusCode::PRECONDITION_FAILED,
-            "PreconditionFailed",
-            "At least one of the pre-conditions you specified did not hold",
-        ));
+        return Err(S3Error::precondition_failed());
     }
     if let Some(v) = ctx.header("if-none-match") {
         if matches(v) {
@@ -720,11 +742,7 @@ async fn copy_object(state: &AppState, ctx: &Ctx, bucket: &str, key: &str) -> S3
     if let Some(v) = ctx.header("x-amz-copy-source-if-match")
         && v.trim_matches('"') != src.etag
     {
-        return Err(S3Error::new(
-            StatusCode::PRECONDITION_FAILED,
-            "PreconditionFailed",
-            "At least one of the pre-conditions you specified did not hold",
-        ));
+        return Err(S3Error::precondition_failed());
     }
     let replace = ctx
         .header("x-amz-metadata-directive")
@@ -740,6 +758,7 @@ async fn copy_object(state: &AppState, ctx: &Ctx, bucket: &str, key: &str) -> S3
         NewObject {
             content_type: src.content_type.clone(),
             metadata: src.metadata_map(),
+            only_if_absent: ctx.only_if_absent(),
         }
     };
     let meta = storage.copy_object(&ctx.user_id, &src, bucket, key, new).await?;
@@ -834,7 +853,12 @@ async fn complete_upload(
         .map_err(|e| S3Error::new(StatusCode::BAD_REQUEST, "MalformedXML", e.to_string()))?;
     let parts: Vec<(i64, String)> = req.parts.into_iter().map(|p| (p.number, p.etag)).collect();
     let result = match upload {
-        Ok(upload) => state.storage.complete_upload(&upload, &parts).await,
+        Ok(upload) => {
+            state
+                .storage
+                .complete_upload(&upload, &parts, ctx.only_if_absent())
+                .await
+        }
         Err(e) => Err(e),
     };
     let meta = match result {
@@ -932,7 +956,15 @@ async fn list_uploads(state: &AppState, user_id: &str, bucket: &str) -> S3Result
 
 #[cfg(test)]
 mod tests {
-    use super::parse_range;
+    use super::{DeleteRequest, parse_range};
+
+    #[test]
+    fn delete_keys_are_taken_literally() {
+        let xml = "<Delete><Object><Key> a&amp;b </Key></Object><Quiet>true</Quiet></Delete>";
+        let req: DeleteRequest = quick_xml::de::from_reader(xml.as_bytes()).unwrap();
+        assert_eq!(req.objects[0].key, " a&b ");
+        assert!(req.quiet);
+    }
 
     #[test]
     fn ranges() {

@@ -64,7 +64,11 @@ server {
 }
 ```
 
-Keep the `Host` header intact on the S3 hostname: SigV4 signs it. Sign-in attempts are throttled per client address, taken from the last `X-Forwarded-For` hop (or `X-Real-IP`) when the request comes from a proxy on loopback, so make sure your proxy sets one of them. Disable request buffering and body size limits so large uploads stream through.
+Keep the `Host` header intact on the S3 hostname: SigV4 signs it. Sign-in attempts are throttled per client address, taken from `X-Forwarded-For` (or `X-Real-IP`) when the request comes from a proxy on loopback, so make sure your proxy sets one of them. If the proxy reaches the server from another address, as Traefik does in Docker, list its network in `TRUSTED_PROXIES`, for example `TRUSTED_PROXIES=172.16.0.0/12`; otherwise all visitors share one limit. Disable request buffering and body size limits so large uploads stream through.
+
+### Behind Cloudflare
+
+Cloudflare rewrites the `Accept-Encoding` header that rclone signs; the server accounts for that. It also rejects request bodies over 100 MB on the Free and Pro plans, so large files must go up in parts. rclone only switches to multipart at 200 MB by default, so lower the threshold with `--s3-upload-cutoff 50M`. The console already sends files over 32 MB in parts.
 
 ## Backups
 

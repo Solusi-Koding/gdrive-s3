@@ -273,9 +273,17 @@ fn canonical_query(raw: &str, presigned: bool) -> String {
         .join("&")
 }
 
-fn canonical_headers(auth: &ParsedAuth, headers: &HeaderMap) -> String {
+fn canonical_headers(
+    auth: &ParsedAuth,
+    headers: &HeaderMap,
+    accept_encoding: Option<&str>,
+) -> String {
     let mut out = String::new();
     for name in &auth.signed_headers {
+        if let Some(v) = accept_encoding.filter(|_| name == "accept-encoding") {
+            out.push_str(&format!("accept-encoding:{v}\n"));
+            continue;
+        }
         let values: Vec<String> = headers
             .get_all(name.as_str())
             .iter()
@@ -300,7 +308,14 @@ pub fn verify(auth: &ParsedAuth, secret: &str, req: &RequestParts) -> S3Result<(
         return Err(S3Error::access_denied("The host header must be signed"));
     }
     let query = canonical_query(req.raw_query, auth.presigned);
-    let headers = canonical_headers(auth, req.headers);
+    // Cloudflare and other CDNs rewrite Accept-Encoding, which rclone and the AWS SDK for Go sign.
+    // The header has no effect here, so the values those clients send are accepted in its place.
+    let mut header_variants = vec![canonical_headers(auth, req.headers, None)];
+    if auth.signed_headers.iter().any(|h| h == "accept-encoding") {
+        for v in ["identity", "gzip", "gzip, deflate", "gzip, deflate, br", ""] {
+            header_variants.push(canonical_headers(auth, req.headers, Some(v)));
+        }
+    }
     let signed = auth.signed_headers.join(";");
     let scope = format!(
         "{}/{}/{}/aws4_request",
@@ -316,19 +331,21 @@ pub fn verify(auth: &ParsedAuth, secret: &str, req: &RequestParts) -> S3Result<(
         if i == 1 && candidates[0] == candidates[1] {
             break;
         }
-        let canonical = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}",
-            req.method, path, query, headers, signed, auth.payload_hash
-        );
-        let to_sign = format!(
-            "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-            auth.amz_date,
-            scope,
-            sha256_hex(canonical.as_bytes())
-        );
-        let expected = hex::encode(hmac_sha256(&key, to_sign.as_bytes()));
-        if constant_eq(expected.as_bytes(), auth.signature.as_bytes()) {
-            return Ok(());
+        for headers in &header_variants {
+            let canonical = format!(
+                "{}\n{}\n{}\n{}\n{}\n{}",
+                req.method, path, query, headers, signed, auth.payload_hash
+            );
+            let to_sign = format!(
+                "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+                auth.amz_date,
+                scope,
+                sha256_hex(canonical.as_bytes())
+            );
+            let expected = hex::encode(hmac_sha256(&key, to_sign.as_bytes()));
+            if constant_eq(expected.as_bytes(), auth.signature.as_bytes()) {
+                return Ok(());
+            }
         }
     }
     tracing::debug!(
@@ -376,6 +393,49 @@ mod tests {
         let auth = parse(&req, now).unwrap();
         assert_eq!(auth.access_key, "AKIAIOSFODNN7EXAMPLE");
         verify(&auth, "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", &req).unwrap();
+    }
+
+    #[test]
+    fn survives_a_cdn_rewriting_accept_encoding() {
+        let signed = |sent: &str, received: &str, range: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static("s3.example.com"));
+            headers.insert("range", HeaderValue::from_static("bytes=0-9"));
+            headers.insert("accept-encoding", HeaderValue::from_str(sent).unwrap());
+            let mut auth = ParsedAuth {
+                access_key: "AK".into(),
+                scope_date: "20130524".into(),
+                region: "us-east-1".into(),
+                service: "s3".into(),
+                signed_headers: vec!["accept-encoding".into(), "host".into(), "range".into()],
+                signature: String::new(),
+                amz_date: "20130524T000000Z".into(),
+                payload_hash: UNSIGNED.into(),
+                presigned: false,
+            };
+            let canonical = format!(
+                "GET\n/b/k\n\n{}\naccept-encoding;host;range\n{UNSIGNED}",
+                canonical_headers(&auth, &headers, None)
+            );
+            let to_sign = format!(
+                "AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n{}",
+                sha256_hex(canonical.as_bytes())
+            );
+            let key = signing_key("secret", "20130524", "us-east-1", "s3");
+            auth.signature = hex::encode(hmac_sha256(&key, to_sign.as_bytes()));
+            headers.insert("accept-encoding", HeaderValue::from_str(received).unwrap());
+            headers.insert("range", HeaderValue::from_str(range).unwrap());
+            let req = RequestParts {
+                method: "GET",
+                raw_path: "/b/k",
+                raw_query: "",
+                headers: &headers,
+            };
+            verify(&auth, "secret", &req).is_ok()
+        };
+        assert!(signed("identity", "gzip, br", "bytes=0-9"));
+        assert!(signed("gzip", "gzip, br", "bytes=0-9"));
+        assert!(!signed("identity", "gzip, br", "bytes=0-99"));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -206,6 +206,11 @@ pub fn router(state: AppState) -> Router<AppState> {
             "/buckets/{bucket}/objects",
             get(list_objects).post(upload_object).delete(delete_object),
         )
+        .route("/buckets/{bucket}/uploads", post(start_upload))
+        .route(
+            "/buckets/{bucket}/uploads/{id}",
+            put(upload_part).post(finish_upload).delete(abort_upload),
+        )
         .route("/buckets/{bucket}/download-link", post(download_link))
         .route("/keys", get(list_keys).post(create_key))
         .route("/keys/{key}", delete(delete_key))
@@ -243,7 +248,7 @@ async fn login(
     if email.is_empty() || body.password.is_empty() || body.password.len() > 1024 {
         return Err(bad_request("Email and password are required"));
     }
-    let ip = client_ip(&headers, peer);
+    let ip = client_ip(&headers, peer, &state.cfg.trusted_proxies);
     // The per-account cap holds even if an attacker rotates addresses.
     let keys = [
         (format!("login:{ip}:{email}"), 10),
@@ -299,7 +304,7 @@ async fn register(
     if !state.cfg.allow_registration {
         return Err(forbidden("Registration is closed on this server"));
     }
-    let limit_key = format!("register:{}", client_ip(&headers, peer));
+    let limit_key = format!("register:{}", client_ip(&headers, peer, &state.cfg.trusted_proxies));
     if state.limiter.blocked(&limit_key, 5) {
         return Err(too_many_attempts());
     }
@@ -763,7 +768,7 @@ async fn delete_account(
     Extension(user): Extension<User>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    find_account(&state, &user.id, &id).await?;
+    let account = find_account(&state, &user.id, &id).await?;
     let (chunks, stored) = state.storage.stored_on_account(&id).await?;
     if chunks > 0 || stored > 0 {
         return Err(ApiError(
@@ -777,6 +782,7 @@ async fn delete_account(
         .bind(&user.id)
         .execute(&state.storage.db)
         .await?;
+    state.storage.drain_account_gc(account).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -962,15 +968,8 @@ struct KeyQuery {
     key: String,
 }
 
-async fn upload_object(
-    State(state): State<AppState>,
-    Extension(user): Extension<User>,
-    Path(bucket): Path<String>,
-    Query(q): Query<KeyQuery>,
-    req: Request,
-) -> ApiResult<Json<Value>> {
-    let len: u64 = req
-        .headers()
+fn content_length(headers: &HeaderMap) -> ApiResult<u64> {
+    headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok())
@@ -979,7 +978,106 @@ async fn upload_object(
                 StatusCode::LENGTH_REQUIRED,
                 "Content-Length is required".into(),
             )
-        })?;
+        })
+}
+
+#[derive(Deserialize)]
+struct StartUploadBody {
+    key: String,
+    content_type: Option<String>,
+}
+
+async fn start_upload(
+    State(state): State<AppState>,
+    Extension(user): Extension<User>,
+    Path(bucket): Path<String>,
+    Json(body): Json<StartUploadBody>,
+) -> ApiResult<Json<Value>> {
+    let new = NewObject {
+        content_type: body
+            .content_type
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "application/octet-stream".into()),
+        metadata: BTreeMap::new(),
+        only_if_absent: false,
+    };
+    let id = state
+        .storage
+        .create_upload(&user.id, &bucket, &body.key, new)
+        .await?;
+    Ok(Json(json!({ "upload_id": id })))
+}
+
+#[derive(Deserialize)]
+struct PartQuery {
+    key: String,
+    part: i64,
+}
+
+async fn upload_part(
+    State(state): State<AppState>,
+    Extension(user): Extension<User>,
+    Path((bucket, id)): Path<(String, String)>,
+    Query(q): Query<PartQuery>,
+    req: Request,
+) -> ApiResult<Json<Value>> {
+    let len = content_length(req.headers())?;
+    let upload = state
+        .storage
+        .get_upload(&user.id, &bucket, &q.key, &id)
+        .await?;
+    let stream = body::from_axum(req.into_body());
+    let etag = state
+        .storage
+        .upload_part(&upload, q.part, len, stream, None)
+        .await?;
+    Ok(Json(json!({ "etag": etag })))
+}
+
+#[derive(Deserialize)]
+struct FinishUploadBody {
+    key: String,
+    /// ETags of all parts, in order, starting at part 1.
+    etags: Vec<String>,
+}
+
+async fn finish_upload(
+    State(state): State<AppState>,
+    Extension(user): Extension<User>,
+    Path((bucket, id)): Path<(String, String)>,
+    Json(body): Json<FinishUploadBody>,
+) -> ApiResult<Json<Value>> {
+    let upload = state
+        .storage
+        .get_upload(&user.id, &bucket, &body.key, &id)
+        .await?;
+    let parts: Vec<(i64, String)> = (1..).zip(body.etags).collect();
+    let meta = state
+        .storage
+        .complete_upload(&upload, &parts, false)
+        .await?;
+    Ok(Json(
+        json!({ "key": meta.key, "size": meta.size, "etag": meta.etag }),
+    ))
+}
+
+async fn abort_upload(
+    State(state): State<AppState>,
+    Extension(user): Extension<User>,
+    Path((bucket, id)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    state.storage.abort_upload(&user.id, &bucket, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn upload_object(
+    State(state): State<AppState>,
+    Extension(user): Extension<User>,
+    Path(bucket): Path<String>,
+    Query(q): Query<KeyQuery>,
+    req: Request,
+) -> ApiResult<Json<Value>> {
+    let len = content_length(req.headers())?;
     let content_type = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -1000,6 +1098,7 @@ async fn upload_object(
             NewObject {
                 content_type,
                 metadata: BTreeMap::new(),
+                only_if_absent: false,
             },
         )
         .await?;
