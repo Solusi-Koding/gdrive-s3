@@ -18,7 +18,7 @@ use crate::{
     error::S3Error,
     limit::client_ip,
     state::AppState,
-    storage::NewObject,
+    storage::{NewObject, ObjectMeta},
     util::{
         constant_eq, hash_password, hash_password_async, hmac_sha256, now, random_access_key,
         random_token, valid_email, verify_password_async,
@@ -206,6 +206,9 @@ pub fn router(state: AppState) -> Router<AppState> {
             "/buckets/{bucket}/objects",
             get(list_objects).post(upload_object).delete(delete_object),
         )
+        .route("/buckets/{bucket}/objects/delete", post(delete_many))
+        .route("/buckets/{bucket}/folders", get(folder_stats))
+        .route("/buckets/{bucket}/search", get(search_objects))
         .route("/buckets/{bucket}/uploads", post(start_upload))
         .route(
             "/buckets/{bucket}/uploads/{id}",
@@ -941,26 +944,68 @@ async fn list_objects(
             q.limit.unwrap_or(500).min(1000),
         )
         .await?;
-    let objects: Vec<Value> = listing
-        .objects
-        .iter()
-        .map(|o| {
-            json!({
-                "key": o.key,
-                "size": o.size,
-                "etag": o.etag,
-                "content_type": o.content_type,
-                "last_modified": o.last_modified,
-                "metadata": o.metadata_map(),
-            })
-        })
-        .collect();
+    let objects: Vec<Value> = listing.objects.iter().map(object_json).collect();
     Ok(Json(json!({
         "prefixes": listing.prefixes,
         "objects": objects,
         "truncated": listing.truncated,
         "next": listing.next_marker,
     })))
+}
+
+fn object_json(o: &ObjectMeta) -> Value {
+    json!({
+        "key": o.key,
+        "size": o.size,
+        "etag": o.etag,
+        "content_type": o.content_type,
+        "last_modified": o.last_modified,
+        "metadata": o.metadata_map(),
+    })
+}
+
+#[derive(Deserialize)]
+struct FolderQuery {
+    prefix: Option<String>,
+}
+
+async fn folder_stats(
+    State(state): State<AppState>,
+    Extension(user): Extension<User>,
+    Path(bucket): Path<String>,
+    Query(q): Query<FolderQuery>,
+) -> ApiResult<Json<Value>> {
+    let prefix = q.prefix.unwrap_or_default();
+    let stats = state
+        .storage
+        .folder_stats(&user.id, &bucket, &prefix)
+        .await?;
+    Ok(Json(json!(stats)))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    prefix: Option<String>,
+    q: String,
+}
+
+async fn search_objects(
+    State(state): State<AppState>,
+    Extension(user): Extension<User>,
+    Path(bucket): Path<String>,
+    Query(q): Query<SearchQuery>,
+) -> ApiResult<Json<Value>> {
+    let text = q.q.trim();
+    if text.is_empty() {
+        return Err(bad_request("Enter something to search for"));
+    }
+    let prefix = q.prefix.unwrap_or_default();
+    let (objects, truncated) = state
+        .storage
+        .search_objects(&user.id, &bucket, &prefix, text, 500)
+        .await?;
+    let objects: Vec<Value> = objects.iter().map(object_json).collect();
+    Ok(Json(json!({ "objects": objects, "truncated": truncated })))
 }
 
 #[derive(Deserialize)]
@@ -1107,6 +1152,29 @@ async fn upload_object(
     ))
 }
 
+/// Deletes one object, or everything beneath it when the key ends with a slash.
+async fn delete_tree(state: &AppState, user: &User, bucket: &str, key: &str) -> ApiResult<()> {
+    if !key.ends_with('/') {
+        state.storage.delete_object(&user.id, bucket, key).await?;
+        return Ok(());
+    }
+    loop {
+        let listing = state
+            .storage
+            .list_objects(&user.id, bucket, key, None, None, 1000)
+            .await?;
+        for o in &listing.objects {
+            state
+                .storage
+                .delete_object(&user.id, bucket, &o.key)
+                .await?;
+        }
+        if !listing.truncated {
+            return Ok(());
+        }
+    }
+}
+
 async fn delete_object(
     State(state): State<AppState>,
     Extension(user): Extension<User>,
@@ -1114,27 +1182,24 @@ async fn delete_object(
     Query(q): Query<KeyQuery>,
 ) -> ApiResult<StatusCode> {
     state.storage.require_bucket(&user.id, &bucket).await?;
-    if q.key.ends_with('/') {
-        loop {
-            let listing = state
-                .storage
-                .list_objects(&user.id, &bucket, &q.key, None, None, 1000)
-                .await?;
-            for o in &listing.objects {
-                state
-                    .storage
-                    .delete_object(&user.id, &bucket, &o.key)
-                    .await?;
-            }
-            if !listing.truncated {
-                break;
-            }
-        }
-    } else {
-        state
-            .storage
-            .delete_object(&user.id, &bucket, &q.key)
-            .await?;
+    delete_tree(&state, &user, &bucket, &q.key).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct DeleteManyBody {
+    keys: Vec<String>,
+}
+
+async fn delete_many(
+    State(state): State<AppState>,
+    Extension(user): Extension<User>,
+    Path(bucket): Path<String>,
+    Json(body): Json<DeleteManyBody>,
+) -> ApiResult<StatusCode> {
+    state.storage.require_bucket(&user.id, &bucket).await?;
+    for key in &body.keys {
+        delete_tree(&state, &user, &bucket, key).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1146,15 +1211,28 @@ fn download_purpose(bucket: &str, key: &str) -> String {
     )
 }
 
+const DOWNLOAD_LINK_SECS: i64 = 300;
+const MAX_LINK_SECS: i64 = 7 * 24 * 3600;
+
+#[derive(Deserialize)]
+struct LinkBody {
+    key: String,
+    expires_in: Option<i64>,
+}
+
 async fn download_link(
     State(state): State<AppState>,
     Extension(user): Extension<User>,
     Path(bucket): Path<String>,
-    Json(q): Json<KeyQuery>,
+    Json(q): Json<LinkBody>,
 ) -> ApiResult<Json<Value>> {
+    let ttl = q.expires_in.unwrap_or(DOWNLOAD_LINK_SECS);
+    if !(1..=MAX_LINK_SECS).contains(&ttl) {
+        return Err(bad_request("Links can last at most 7 days"));
+    }
     state.storage.require_bucket(&user.id, &bucket).await?;
     state.storage.head_object(&bucket, &q.key).await?;
-    let token = issue_token(&state, &download_purpose(&bucket, &q.key), &user.id, 300);
+    let token = issue_token(&state, &download_purpose(&bucket, &q.key), &user.id, ttl);
     let url = format!(
         "/api/buckets/{}/download?key={}&token={}",
         urlencoding::encode(&bucket),
@@ -1181,6 +1259,14 @@ async fn download_object(
             "download link expired".into(),
         ));
     };
+    let active: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM users WHERE id = ? AND disabled = 0")
+            .bind(&user_id)
+            .fetch_optional(&state.storage.db)
+            .await?;
+    if active.is_none() {
+        return Err(forbidden("This link is no longer available"));
+    }
     state.storage.require_bucket(&user_id, &bucket).await?;
     let meta = state.storage.head_object(&bucket, &q.key).await?;
     let size = meta.size as u64;
@@ -1197,6 +1283,8 @@ async fn download_object(
     let mut resp = Body::from_stream(stream).into_response();
     let h = resp.headers_mut();
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    // A cached copy would outlive the link's expiry.
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Ok(v) = HeaderValue::from_str(&meta.content_type) {
         h.insert(header::CONTENT_TYPE, v);
     }

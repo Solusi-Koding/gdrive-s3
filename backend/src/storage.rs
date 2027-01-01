@@ -91,6 +91,15 @@ pub struct Listing {
     pub next_marker: Option<String>,
 }
 
+/// Totals of everything beneath a folder. `files` leaves out empty `name/` marker objects.
+#[derive(Clone, Debug, sqlx::FromRow, Serialize)]
+pub struct FolderStats {
+    pub prefix: String,
+    pub files: i64,
+    pub size: i64,
+    pub last_modified: i64,
+}
+
 pub struct NewObject {
     pub content_type: String,
     pub metadata: BTreeMap<String, String>,
@@ -925,6 +934,63 @@ impl Storage {
         Ok(listing)
     }
 
+    /// Recursive totals for each direct subfolder of `prefix`. Objects that sit directly in
+    /// `prefix` are summed under an entry whose prefix equals `prefix`.
+    pub async fn folder_stats(
+        &self,
+        user_id: &str,
+        bucket: &str,
+        prefix: &str,
+    ) -> S3Result<Vec<FolderStats>> {
+        self.require_bucket(user_id, bucket).await?;
+        Ok(sqlx::query_as::<_, FolderStats>(
+            "SELECT ?2 || substr(key, ?3 + 1, instr(substr(key, ?3 + 1), '/')) AS prefix,
+                    SUM(substr(key, -1) <> '/') AS files,
+                    SUM(size) AS size,
+                    MAX(last_modified) AS last_modified
+             FROM objects
+             WHERE bucket = ?1 AND key >= ?2 AND key < ?4 AND substr(key, 1, ?3) = ?2
+             GROUP BY 1
+             ORDER BY 1",
+        )
+        .bind(bucket)
+        .bind(prefix)
+        .bind(prefix.chars().count() as i64)
+        .bind(format!("{prefix}\u{10FFFF}"))
+        .fetch_all(&self.db)
+        .await?)
+    }
+
+    /// Files anywhere beneath `prefix` whose path below it contains `text`, ignoring ASCII case.
+    pub async fn search_objects(
+        &self,
+        user_id: &str,
+        bucket: &str,
+        prefix: &str,
+        text: &str,
+        limit: usize,
+    ) -> S3Result<(Vec<ObjectMeta>, bool)> {
+        self.require_bucket(user_id, bucket).await?;
+        let mut rows = sqlx::query_as::<_, ObjectMeta>(
+            "SELECT * FROM objects
+             WHERE bucket = ?1 AND key >= ?2 AND key < ?4 AND substr(key, 1, ?3) = ?2
+               AND substr(key, -1) <> '/'
+               AND instr(lower(substr(key, ?3 + 1)), lower(?5)) > 0
+             ORDER BY key LIMIT ?6",
+        )
+        .bind(bucket)
+        .bind(prefix)
+        .bind(prefix.chars().count() as i64)
+        .bind(format!("{prefix}\u{10FFFF}"))
+        .bind(text)
+        .bind(limit as i64 + 1)
+        .fetch_all(&self.db)
+        .await?;
+        let truncated = rows.len() > limit;
+        rows.truncate(limit);
+        Ok((rows, truncated))
+    }
+
     pub async fn create_upload(
         &self,
         user_id: &str,
@@ -1366,6 +1432,62 @@ mod tests {
             .unwrap();
         assert_eq!(queued, 0);
         assert!(storage.drive.download(&account, &file_id, None).await.is_err());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn folder_stats_and_search_cover_nested_objects() {
+        let (storage, dir) = setup_test_storage().await;
+        seed_user_with_local_account(&storage, "alice", "alice@example.com").await;
+        seed_user_with_local_account(&storage, "bob", "bob@example.com").await;
+        storage.create_bucket("alice", "bkt").await.unwrap();
+        for (key, data) in [
+            ("root.txt", &b"1"[..]),
+            ("é_a/", b""),
+            ("é_a/one.SQL", b"22"),
+            ("é_a/deep/er/two.sql", b"333"),
+            ("éxa/three.sql", b"4444"),
+        ] {
+            storage
+                .put_object("alice", "bkt", key, data.len() as u64, body(data), None, plain())
+                .await
+                .unwrap();
+        }
+        let stats = |prefix: &'static str| {
+            let storage = storage.clone();
+            async move {
+                storage
+                    .folder_stats("alice", "bkt", prefix)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|f| (f.prefix, f.files, f.size))
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(
+            stats("").await,
+            [("".into(), 1, 1), ("é_a/".into(), 2, 5), ("éxa/".into(), 1, 4)]
+        );
+        assert_eq!(stats("é_a/").await, [("é_a/".into(), 1, 2), ("é_a/deep/".into(), 1, 3)]);
+        assert!(stats("missing/").await.is_empty());
+
+        let (hits, more) = storage.search_objects("alice", "bkt", "é_a/", "SQL", 10).await.unwrap();
+        let keys: Vec<_> = hits.iter().map(|o| o.key.as_str()).collect();
+        assert_eq!(keys, ["é_a/deep/er/two.sql", "é_a/one.SQL"]);
+        assert!(!more);
+        // The folder being searched is not part of the match, and % is not a wildcard.
+        assert!(storage.search_objects("alice", "bkt", "é_a/", "_a", 10).await.unwrap().0.is_empty());
+        assert!(storage.search_objects("alice", "bkt", "", "%", 10).await.unwrap().0.is_empty());
+        let (hits, more) = storage.search_objects("alice", "bkt", "", "sql", 2).await.unwrap();
+        assert_eq!((hits.len(), more), (2, true));
+
+        assert_eq!(storage.folder_stats("bob", "bkt", "").await.unwrap_err().code, "AccessDenied");
+        assert_eq!(
+            storage.search_objects("bob", "bkt", "", "sql", 10).await.unwrap_err().code,
+            "AccessDenied"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

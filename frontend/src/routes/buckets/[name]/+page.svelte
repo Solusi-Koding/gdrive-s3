@@ -1,7 +1,8 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { api, uploadFile, type Listing, type ObjectItem } from '#lib/api.js';
+	import { api, uploadFile, type FolderStats, type Listing, type ObjectItem } from '#lib/api.js';
 	import { bytes, date } from '#lib/format.js';
 	import CopyButton from '#lib/components/app/copy-button.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
@@ -22,6 +23,9 @@
 	import Trash2Icon from '@lucide/svelte/icons/trash-2';
 	import SearchIcon from '@lucide/svelte/icons/search';
 	import AlertTriangleIcon from '@lucide/svelte/icons/triangle-alert';
+	import ArrowUpIcon from '@lucide/svelte/icons/arrow-up';
+	import ArrowDownIcon from '@lucide/svelte/icons/arrow-down';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { toast } from 'svelte-sonner';
 
 	const bucket = $derived(page.params.name ?? '');
@@ -38,9 +42,27 @@
 	let folderName = $state('');
 	let folderError = $state('');
 	let creatingFolder = $state(false);
-	let toDelete = $state<{ key: string; folder: boolean } | null>(null);
+	let toDelete = $state<string[] | null>(null);
 	let deleting = $state(false);
 	let detailItem = $state<ObjectItem | null>(null);
+
+	type SortKey = 'name' | 'size' | 'modified';
+	let sortBy = $state<SortKey>('name');
+	let sortDesc = $state(false);
+	let stats = $state<Map<string, FolderStats> | null>(null);
+	let statsFailed = $state(false);
+	let found = $state<{ text: string; objects: ObjectItem[]; truncated: boolean } | null>(null);
+	let searching = $state(false);
+	const selected = new SvelteSet<string>();
+
+	const LINK_TTLS = [
+		{ seconds: 3600, label: '1 hour' },
+		{ seconds: 86400, label: '1 day' },
+		{ seconds: 604800, label: '7 days' }
+	];
+	let linkTtl = $state(86400);
+	let shareLink = $state('');
+	let creatingLink = $state(false);
 
 	const dragging = $derived(dragDepth > 0);
 
@@ -68,28 +90,78 @@
 		return p ? `${base}?prefix=${encodeURIComponent(p)}` : base;
 	}
 
+	const apiBase = $derived(`/buckets/${encodeURIComponent(bucket)}`);
+
+	let loadId = 0;
 	async function load() {
+		const id = ++loadId;
 		loading = true;
 		error = '';
+		found = null;
+		searching = false;
+		selected.clear();
+		loadStats(id);
 		try {
-			listing = await api.get<Listing>(
-				`/buckets/${encodeURIComponent(bucket)}/objects?prefix=${encodeURIComponent(prefix)}`
-			);
+			const result = await api.get<Listing>(`${apiBase}/objects?prefix=${encodeURIComponent(prefix)}`);
+			if (id === loadId) listing = result;
 		} catch (e) {
+			if (id !== loadId) return;
 			error = (e as Error).message;
 			listing = null;
 		} finally {
-			loading = false;
+			if (id === loadId) loading = false;
 		}
+	}
+
+	async function loadStats(id: number) {
+		stats = null;
+		statsFailed = false;
+		try {
+			const rows = await api.get<FolderStats[]>(`${apiBase}/folders?prefix=${encodeURIComponent(prefix)}`);
+			if (id === loadId) stats = new Map(rows.map((r) => [r.prefix, r]));
+		} catch {
+			if (id === loadId) statsFailed = true;
+		}
+	}
+
+	async function searchAll() {
+		const text = filter.trim();
+		if (!text) return;
+		const id = loadId;
+		searching = true;
+		try {
+			const res = await api.get<{ objects: ObjectItem[]; truncated: boolean }>(
+				`${apiBase}/search?prefix=${encodeURIComponent(prefix)}&q=${encodeURIComponent(text)}`
+			);
+			if (id !== loadId || filter.trim() !== text) return;
+			found = { text, ...res };
+			selected.clear();
+		} catch (e) {
+			if (id === loadId) toast.error((e as Error).message);
+		} finally {
+			if (id === loadId) searching = false;
+		}
+	}
+
+	function onFilterInput() {
+		found = null;
+		selected.clear();
+	}
+
+	function clearFilter() {
+		filter = '';
+		onFilterInput();
 	}
 
 	async function loadMore() {
 		if (!listing?.next) return;
+		const id = loadId;
 		loadingMore = true;
 		try {
 			const more = await api.get<Listing>(
 				`/buckets/${encodeURIComponent(bucket)}/objects?prefix=${encodeURIComponent(prefix)}&after=${encodeURIComponent(listing.next)}`
 			);
+			if (id !== loadId) return;
 			listing = {
 				prefixes: [...listing.prefixes, ...more.prefixes],
 				objects: [...listing.objects, ...more.objects],
@@ -107,7 +179,7 @@
 		void bucket;
 		void prefix;
 		filter = '';
-		load();
+		untrack(load);
 	});
 
 	function name(key: string) {
@@ -118,15 +190,102 @@
 	const totalVisible = $derived((listing?.prefixes.length ?? 0) + visibleObjects.length);
 
 	const filteredPrefixes = $derived.by(() => {
+		if (found) return [];
 		const q = filter.trim().toLowerCase();
-		const list = listing?.prefixes ?? [];
-		return q ? list.filter((p) => name(p).toLowerCase().includes(q)) : list;
+		const list = (listing?.prefixes ?? []).filter((p) => name(p).toLowerCase().includes(q));
+		return sorted(list, (p) => ({
+			name: name(p),
+			size: stats?.get(p)?.size ?? 0,
+			modified: stats?.get(p)?.last_modified ?? 0
+		}));
 	});
 
 	const filteredObjects = $derived.by(() => {
 		const q = filter.trim().toLowerCase();
-		return q ? visibleObjects.filter((o) => name(o.key).toLowerCase().includes(q)) : visibleObjects;
+		const list = found?.objects ?? visibleObjects.filter((o) => name(o.key).toLowerCase().includes(q));
+		return sorted(list, (o) => ({ name: name(o.key), size: o.size, modified: o.last_modified }));
 	});
+
+	const visibleKeys = $derived([...filteredPrefixes, ...filteredObjects.map((o) => o.key)]);
+	const allSelected = $derived(visibleKeys.length > 0 && visibleKeys.every((k) => selected.has(k)));
+
+	const total = $derived.by(() => {
+		let size = 0;
+		let files = 0;
+		for (const s of stats?.values() ?? []) {
+			size += s.size;
+			files += s.files;
+		}
+		return { size, files };
+	});
+
+	function sum(keys: string[]) {
+		const sizes = new Map((found?.objects ?? listing?.objects ?? []).map((o) => [o.key, o.size]));
+		let size = 0;
+		let files = 0;
+		for (const key of keys) {
+			if (key.endsWith('/')) {
+				const folder = stats?.get(key);
+				if (!folder) return null;
+				size += folder.size;
+				files += folder.files;
+			} else {
+				size += sizes.get(key) ?? detailItem?.size ?? 0;
+				files += 1;
+			}
+		}
+		return `${fileCount(files)}, ${bytes(size)}`;
+	}
+
+	function fileCount(n: number) {
+		return `${n.toLocaleString()} ${n === 1 ? 'file' : 'files'}`;
+	}
+
+	function sorted<T>(list: T[], fields: (item: T) => { name: string; size: number; modified: number }): T[] {
+		const dir = sortDesc ? -1 : 1;
+		return list
+			.map((item) => ({ item, f: fields(item) }))
+			.sort((a, b) => {
+				const byName = a.f.name.localeCompare(b.f.name, undefined, { numeric: true });
+				if (sortBy === 'name') return dir * byName;
+				return dir * (a.f[sortBy] - b.f[sortBy]) || byName;
+			})
+			.map(({ item }) => item);
+	}
+
+	function sortOn(key: SortKey) {
+		if (sortBy === key) sortDesc = !sortDesc;
+		else {
+			sortBy = key;
+			sortDesc = key !== 'name';
+		}
+	}
+
+	function toggle(key: string) {
+		if (!selected.delete(key)) selected.add(key);
+	}
+
+	function toggleAll() {
+		if (allSelected) selected.clear();
+		else for (const k of visibleKeys) selected.add(k);
+	}
+
+	function showDetails(o: ObjectItem) {
+		shareLink = '';
+		detailItem = o;
+	}
+
+	async function createLink(key: string) {
+		creatingLink = true;
+		try {
+			const { url } = await api.post<{ url: string }>(`${apiBase}/download-link`, { key, expires_in: linkTtl });
+			if (detailItem?.key === key) shareLink = new URL(url, location.origin).href;
+		} catch (e) {
+			toast.error((e as Error).message);
+		} finally {
+			creatingLink = false;
+		}
+	}
 
 	function startUploads(files: FileList | File[]) {
 		const list = Array.from(files);
@@ -191,21 +350,54 @@
 
 	async function remove() {
 		if (!toDelete) return;
-		const { key, folder } = toDelete;
+		const keys = toDelete;
 		deleting = true;
 		try {
-			await api.del(`/buckets/${encodeURIComponent(bucket)}/objects?key=${encodeURIComponent(key)}`);
-			toast.success(folder ? `Folder ${name(key)} deleted` : `${name(key)} deleted`);
-			if (detailItem?.key === key) detailItem = null;
-			await load();
+			await api.post(`${apiBase}/objects/delete`, { keys });
+			toast.success(keys.length === 1 ? `${name(keys[0])} deleted` : `${keys.length} items deleted`);
+			if (detailItem && keys.includes(detailItem.key)) detailItem = null;
 		} catch (e) {
 			toast.error((e as Error).message);
 		} finally {
 			deleting = false;
 			toDelete = null;
+			const again = found !== null;
+			await load();
+			if (again) await searchAll();
 		}
 	}
 </script>
+
+{#snippet sortHead(key: SortKey, label: string, className = '')}
+	<Table.Head class={className} aria-sort={sortBy === key ? (sortDesc ? 'descending' : 'ascending') : 'none'}>
+		<button
+			type="button"
+			class="focus-visible:ring-ring inline-flex items-center gap-1 rounded-xs underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:outline-none"
+			onclick={() => sortOn(key)}
+		>
+			{label}
+			{#if sortBy === key}
+				{#if sortDesc}
+					<ArrowDownIcon class="size-3.5" aria-hidden="true" />
+				{:else}
+					<ArrowUpIcon class="size-3.5" aria-hidden="true" />
+				{/if}
+			{/if}
+		</button>
+	</Table.Head>
+{/snippet}
+
+{#snippet selectBox(key: string)}
+	<label class="-m-3 block shrink-0 p-3 md:m-0 md:p-0">
+		<input
+			type="checkbox"
+			class="accent-brand block size-5 md:size-4"
+			checked={selected.has(key)}
+			onchange={() => toggle(key)}
+			aria-label="Select {name(key)}"
+		/>
+	</label>
+{/snippet}
 
 <svelte:head><title>{bucket} · gdrive-s3</title></svelte:head>
 
@@ -331,19 +523,76 @@
 
 	{#if !loading && !error && totalVisible > 0}
 		<div class="mt-5 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-			<div class="relative w-full sm:max-w-xs">
-				<SearchIcon
-					class="text-muted-foreground pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2"
-					aria-hidden="true"
-				/>
-				<Label for="object-filter" class="sr-only">Filter objects in this folder</Label>
-				<Input id="object-filter" bind:value={filter} placeholder="Filter in this view..." class="pl-9" />
-			</div>
+			<form
+				class="flex w-full gap-2 sm:max-w-md"
+				role="search"
+				onsubmit={(e) => {
+					e.preventDefault();
+					searchAll();
+				}}
+			>
+				<div class="relative min-w-0 flex-1">
+					<SearchIcon
+						class="text-muted-foreground pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2"
+						aria-hidden="true"
+					/>
+					<Label for="object-filter" class="sr-only">Filter this folder, or press Enter to search subfolders</Label>
+					<Input
+						id="object-filter"
+						bind:value={filter}
+						oninput={onFilterInput}
+						placeholder="Filter this folder..."
+						class="pl-9"
+					/>
+				</div>
+				{#if filter.trim() && !found}
+					<Button type="submit" variant="outline" disabled={searching}>
+						{searching ? 'Searching…' : 'Search subfolders'}
+					</Button>
+				{/if}
+			</form>
 			<p class="text-muted-foreground text-xs tabular-nums">
-				{listing?.prefixes.length ?? 0} {(listing?.prefixes.length ?? 0) === 1 ? 'folder' : 'folders'},
-				{visibleObjects.length} {visibleObjects.length === 1 ? 'file' : 'files'}
-				{#if listing?.truncated}(more available){/if}
+				{#if found}
+					{fileCount(found.objects.length)} found
+					{#if found.truncated}(first {found.objects.length} shown, refine the search for more){/if}
+				{:else}
+					{listing?.prefixes.length ?? 0} {(listing?.prefixes.length ?? 0) === 1 ? 'folder' : 'folders'},
+					{fileCount(visibleObjects.length)}
+					{#if listing?.truncated}(more available){/if}
+					{#if stats}
+						· {bytes(total.size)} total{#if listing?.prefixes.length}{' '}in {fileCount(total.files)}{/if}
+					{/if}
+				{/if}
 			</p>
+		</div>
+		<div class="mt-3 flex items-center gap-2 md:hidden">
+			<Label for="object-sort" class="text-muted-foreground shrink-0 text-xs">Sort by</Label>
+			<select
+				id="object-sort"
+				bind:value={sortBy}
+				onchange={() => (sortDesc = sortBy !== 'name')}
+				class="bg-card border-input focus-visible:border-ring focus-visible:ring-ring/40 h-10 rounded-md border px-2.5 text-sm outline-none focus-visible:ring-2"
+			>
+				<option value="name">Name (A-Z)</option>
+				<option value="size">Largest size</option>
+				<option value="modified">Recently modified</option>
+			</select>
+		</div>
+	{/if}
+
+	{#if selected.size > 0}
+		<div
+			class="bg-card sticky top-2 z-10 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2"
+			role="status"
+		>
+			<p class="text-sm tabular-nums">
+				<span class="font-medium">{selected.size} selected</span>
+				{#if sum([...selected])}<span class="text-muted-foreground">· {sum([...selected])}</span>{/if}
+			</p>
+			<div class="flex gap-1">
+				<Button variant="ghost" size="sm" onclick={() => selected.clear()}>Clear</Button>
+				<Button variant="destructive-ghost" size="sm" onclick={() => (toDelete = [...selected])}>Delete selected</Button>
+			</div>
 		</div>
 	{/if}
 
@@ -380,9 +629,20 @@
 			<div class="bg-card rounded-lg border border-dashed p-8 text-center">
 				<p class="font-medium">No items match "{filter}"</p>
 				<p class="text-muted-foreground mt-1 text-sm">
-					This filter checks currently loaded items in <code class="font-mono text-xs">{prefix || '/'}</code>.
+					{#if found}
+						Nothing in <code class="font-mono text-xs">{prefix || '/'}</code> or its subfolders has that in its name.
+					{:else}
+						Only items loaded from <code class="font-mono text-xs">{prefix || '/'}</code> were checked.
+					{/if}
 				</p>
-				<Button variant="outline" size="sm" class="mt-3" onclick={() => (filter = '')}>Clear filter</Button>
+				<div class="mt-3 flex justify-center gap-2">
+					{#if !found}
+						<Button variant="outline" size="sm" onclick={searchAll} disabled={searching}>
+							{searching ? 'Searching…' : 'Search subfolders'}
+						</Button>
+					{/if}
+					<Button variant="outline" size="sm" onclick={clearFilter}>Clear filter</Button>
+				</div>
 			</div>
 		{:else if listing}
 			<!-- Desktop and tablet table -->
@@ -395,16 +655,28 @@
 				<Table.Root>
 					<Table.Header>
 						<Table.Row>
-							<Table.Head>Name</Table.Head>
-							<Table.Head class="text-right">Size</Table.Head>
+							<Table.Head class="w-10">
+								<input
+									type="checkbox"
+									class="accent-brand block size-4"
+									checked={allSelected}
+									indeterminate={selected.size > 0 && !allSelected}
+									onchange={toggleAll}
+									aria-label="Select all"
+								/>
+							</Table.Head>
+							{@render sortHead('name', 'Name')}
+							{@render sortHead('size', 'Size', 'text-right')}
 							<Table.Head class="hidden lg:table-cell">Type</Table.Head>
-							<Table.Head>Modified</Table.Head>
+							{@render sortHead('modified', 'Modified')}
 							<Table.Head class="text-right">Actions</Table.Head>
 						</Table.Row>
 					</Table.Header>
 					<Table.Body>
 						{#each filteredPrefixes as p (p)}
+							{@const folder = stats?.get(p)}
 							<Table.Row>
+								<Table.Cell>{@render selectBox(p)}</Table.Cell>
 								<Table.Cell>
 									<a
 										href={hrefFor(p)}
@@ -414,11 +686,22 @@
 										<span class="break-all">{name(p)}</span>
 									</a>
 								</Table.Cell>
-								<Table.Cell class="text-muted-foreground text-right">Folder</Table.Cell>
-								<Table.Cell class="hidden lg:table-cell"></Table.Cell>
-								<Table.Cell></Table.Cell>
+								<Table.Cell class="text-right whitespace-nowrap tabular-nums">
+									{#if folder}
+										{bytes(folder.size)}
+										<span class="text-muted-foreground block text-xs">{fileCount(folder.files)}</span>
+									{:else if statsFailed}
+										<span class="text-muted-foreground">n/a</span>
+									{:else}
+										<Skeleton class="ml-auto h-4 w-16" />
+									{/if}
+								</Table.Cell>
+								<Table.Cell class="text-muted-foreground hidden lg:table-cell">Folder</Table.Cell>
+								<Table.Cell class="text-muted-foreground whitespace-nowrap">
+									{folder ? date(folder.last_modified) : ''}
+								</Table.Cell>
 								<Table.Cell class="text-right">
-									<Button variant="destructive-ghost" size="sm" onclick={() => (toDelete = { key: p, folder: true })}>
+									<Button variant="destructive-ghost" size="sm" onclick={() => (toDelete = [p])}>
 										Delete
 									</Button>
 								</Table.Cell>
@@ -426,11 +709,12 @@
 						{/each}
 						{#each filteredObjects as o (o.key)}
 							<Table.Row>
+								<Table.Cell>{@render selectBox(o.key)}</Table.Cell>
 								<Table.Cell class="max-w-md">
 									<button
 										type="button"
 										class="focus-visible:ring-ring inline-flex max-w-full items-center gap-2 rounded-xs text-left font-mono hover:underline underline-offset-4 focus-visible:ring-2 focus-visible:outline-none"
-										onclick={() => (detailItem = o)}
+										onclick={() => showDetails(o)}
 									>
 										<FileIcon class="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
 										<span class="truncate" title={o.key}>{name(o.key)}</span>
@@ -447,7 +731,7 @@
 										<Button
 											variant="ghost"
 											size="icon-sm"
-											onclick={() => (detailItem = o)}
+											onclick={() => showDetails(o)}
 											aria-label="Details for {name(o.key)}"
 										>
 											<InfoIcon class="size-4" aria-hidden="true" />
@@ -455,7 +739,7 @@
 										<Button
 											variant="destructive-ghost"
 											size="sm"
-											onclick={() => (toDelete = { key: o.key, folder: false })}
+											onclick={() => (toDelete = [o.key])}
 										>
 											Delete
 										</Button>
@@ -470,18 +754,27 @@
 			<!-- Mobile stacked card list -->
 			<ul class="space-y-2.5 md:hidden">
 				{#each filteredPrefixes as p (p)}
-					<li class="bg-card flex items-center justify-between gap-2 rounded-lg border p-3.5">
+					{@const folder = stats?.get(p)}
+					<li class="bg-card flex items-center justify-between gap-2.5 rounded-lg border p-3.5">
+						{@render selectBox(p)}
 						<a
 							href={hrefFor(p)}
 							class="focus-visible:ring-ring inline-flex min-h-11 min-w-0 flex-1 items-center gap-2.5 rounded-xs font-mono text-sm font-medium focus-visible:ring-2 focus-visible:outline-none"
 						>
 							<FolderIcon class="text-brand size-4 shrink-0" aria-hidden="true" />
-							<span class="break-all">{name(p)}</span>
+							<span class="min-w-0">
+								<span class="block break-all">{name(p)}</span>
+								{#if folder}
+									<span class="text-muted-foreground mt-0.5 block font-sans text-xs font-normal tabular-nums">
+										{bytes(folder.size)} · {fileCount(folder.files)}
+									</span>
+								{/if}
+							</span>
 						</a>
 						<Button
 							variant="destructive-ghost"
 							size="icon-sm"
-							onclick={() => (toDelete = { key: p, folder: true })}
+							onclick={() => (toDelete = [p])}
 							aria-label="Delete folder {name(p)}"
 						>
 							<Trash2Icon class="size-4" aria-hidden="true" />
@@ -493,7 +786,7 @@
 						<button
 							type="button"
 							class="focus-visible:ring-ring flex w-full items-start gap-2.5 rounded-xs text-left focus-visible:ring-2 focus-visible:outline-none"
-							onclick={() => (detailItem = o)}
+							onclick={() => showDetails(o)}
 						>
 							<FileIcon class="text-muted-foreground mt-0.5 size-4 shrink-0" aria-hidden="true" />
 							<div class="min-w-0 flex-1">
@@ -503,19 +796,20 @@
 								</p>
 							</div>
 						</button>
-						<div class="mt-3 flex items-center gap-2 border-t pt-2.5">
+						<div class="mt-3 flex items-center gap-2.5 border-t pt-2.5">
+							{@render selectBox(o.key)}
 							<Button variant="outline" size="sm" class="flex-1" onclick={() => download(o)}>
 								<DownloadIcon class="size-3.5" aria-hidden="true" />
 								Download
 							</Button>
-							<Button variant="ghost" size="sm" onclick={() => (detailItem = o)}>
+							<Button variant="ghost" size="sm" onclick={() => showDetails(o)}>
 								<InfoIcon class="size-3.5" aria-hidden="true" />
 								Details
 							</Button>
 							<Button
 								variant="destructive-ghost"
 								size="icon-sm"
-								onclick={() => (toDelete = { key: o.key, folder: false })}
+								onclick={() => (toDelete = [o.key])}
 								aria-label="Delete {name(o.key)}"
 							>
 								<Trash2Icon class="size-4" aria-hidden="true" />
@@ -525,7 +819,7 @@
 				{/each}
 			</ul>
 
-			{#if listing.truncated}
+			{#if listing.truncated && !found}
 				<div class="mt-4 text-center">
 					<Button variant="outline" onclick={loadMore} disabled={loadingMore}>
 						{loadingMore ? 'Loading…' : 'Load more objects'}
@@ -546,7 +840,7 @@
 				<Dialog.Title class="pr-8 font-mono text-base break-all">{name(item.key)}</Dialog.Title>
 				<Dialog.Description>Object properties stored in SQLite index.</Dialog.Description>
 			</Dialog.Header>
-			<dl class="space-y-3 text-sm">
+			<dl class="min-w-0 space-y-3 text-sm">
 				<div class="space-y-1">
 					<dt class="text-muted-foreground text-xs">Full key</dt>
 					<dd class="flex items-center gap-2">
@@ -604,11 +898,40 @@
 						</dd>
 					</div>
 				{/if}
+				<div class="space-y-1.5 border-t pt-3">
+					<dt class="text-muted-foreground text-xs">Share link: anyone who has it can download this file until it expires</dt>
+					<dd class="space-y-2">
+						<div class="flex items-center gap-2">
+							<Label for="link-ttl" class="sr-only">Link expires after</Label>
+							<select
+								id="link-ttl"
+								bind:value={linkTtl}
+								onchange={() => (shareLink = '')}
+								class="bg-card border-input focus-visible:border-ring focus-visible:ring-ring/40 h-9 rounded-md border px-2.5 text-sm outline-none focus-visible:ring-2"
+							>
+								{#each LINK_TTLS as t (t.seconds)}
+									<option value={t.seconds}>{t.label}</option>
+								{/each}
+							</select>
+							<Button variant="outline" disabled={creatingLink} onclick={() => createLink(item.key)}>
+								{creatingLink ? 'Creating…' : 'Create link'}
+							</Button>
+						</div>
+						{#if shareLink}
+							<div class="flex items-center gap-2">
+								<code class="bg-muted min-w-0 flex-1 truncate rounded-md border px-2.5 py-1.5 font-mono text-xs select-all">
+									{shareLink}
+								</code>
+								<CopyButton value={shareLink} label="Share link" iconOnly />
+							</div>
+						{/if}
+					</dd>
+				</div>
 			</dl>
 			<Dialog.Footer class="gap-2">
 				<Button
 					variant="destructive-ghost"
-					onclick={() => (toDelete = { key: item.key, folder: false })}
+					onclick={() => (toDelete = [item.key])}
 				>
 					Delete
 				</Button>
@@ -662,13 +985,24 @@
 <AlertDialog.Root open={toDelete !== null} onOpenChange={(o) => !o && (toDelete = null)}>
 	<AlertDialog.Content>
 		<AlertDialog.Header>
-			<AlertDialog.Title>Delete {toDelete?.folder ? 'folder' : 'object'}?</AlertDialog.Title>
+			<AlertDialog.Title>
+				{#if toDelete && toDelete.length > 1}
+					Delete {toDelete.length} items?
+				{:else}
+					Delete {toDelete?.[0]?.endsWith('/') ? 'folder' : 'object'}?
+				{/if}
+			</AlertDialog.Title>
 			<AlertDialog.Description>
-				<span class="font-mono break-all">{toDelete?.key}</span>
-				{toDelete?.folder
-					? ' and every object under it will be removed from Google Drive.'
-					: ' will be removed from Google Drive.'}
-				This cannot be undone.
+				{#if toDelete}
+					{@const contents = sum(toDelete)}
+					{#if toDelete.length > 1}
+						The selected items{toDelete.some((k) => k.endsWith('/')) ? ', including everything inside the folders,' : ''}
+					{:else}
+						<span class="font-mono break-all">{toDelete[0]}</span>
+						{toDelete[0]?.endsWith('/') ? 'and every object under it' : ''}
+					{/if}
+					will be removed from Google Drive{contents ? ` (${contents})` : ''}. This cannot be undone.
+				{/if}
 			</AlertDialog.Description>
 		</AlertDialog.Header>
 		<AlertDialog.Footer>

@@ -32,7 +32,8 @@ Self-hosted S3-compatible object storage that keeps its data in Google Drive. Co
 
 ### Console
 - **Overview** of the combined pool, with ready-to-copy AWS CLI and rclone snippets.
-- **Bucket and object browser:** folders, upload, download, and shareable download links.
+- **Bucket and object browser:** upload, download, folder sizes and file counts, sorting, search across subfolders, and bulk delete.
+- **Share links** for single files that expire after an hour, a day, or 7 days.
 - **Access keys** per user.
 - **Guided Google OAuth setup:** drop the client JSON from Google Cloud and you are done.
 - **Multi-user:** open or closed registration; every user's accounts, buckets, and keys are isolated. The platform admin manages users and the OAuth client.
