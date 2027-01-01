@@ -14,8 +14,10 @@ use std::{net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
 
 use axum::{
     Router,
-    extract::DefaultBodyLimit,
-    http::{HeaderName, HeaderValue, header},
+    extract::{DefaultBodyLimit, Request},
+    http::{HeaderName, HeaderValue, StatusCode, header},
+    middleware::Next,
+    response::Response,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use tower_http::{
@@ -26,6 +28,30 @@ use tower_http::{
 };
 
 use crate::{config::Config, drive::Drive, state::AppState, storage::Storage};
+
+// A CDN that caches the SPA page under a script's URL breaks the console until it expires,
+// so only real, content-hashed assets may be cached.
+async fn console_cache_headers(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let asset = path.starts_with("/_app/");
+    let hashed = asset && path.contains("/immutable/");
+    let mut res = next.run(req).await;
+    let found = res.status().is_success() || res.status() == StatusCode::NOT_MODIFIED;
+    let html = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"text/html"));
+    let value = if hashed && found {
+        "public, max-age=31536000, immutable"
+    } else if asset || html {
+        "no-store"
+    } else {
+        return res;
+    };
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(value));
+    res
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -150,7 +176,9 @@ async fn main() -> anyhow::Result<()> {
     let index = cfg.frontend_dir.join("index.html");
     let admin_app = Router::new()
         .nest("/api", admin::router(state.clone()))
+        .nest_service("/_app", ServeDir::new(cfg.frontend_dir.join("_app")))
         .fallback_service(ServeDir::new(&cfg.frontend_dir).fallback(ServeFile::new(index)))
+        .layer(axum::middleware::from_fn(console_cache_headers))
         .layer(DefaultBodyLimit::disable())
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_CONTENT_TYPE_OPTIONS,
