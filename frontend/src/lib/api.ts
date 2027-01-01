@@ -246,6 +246,8 @@ export type ObjectItem = {
 
 export type Listing = { prefixes: string[]; objects: ObjectItem[]; truncated: boolean; next: string | null };
 
+export type FolderStats = { prefix: string; files: number; size: number; last_modified: number };
+
 export type AccessKey = { access_key: string; name: string; created_at: number };
 
 export type Settings = {

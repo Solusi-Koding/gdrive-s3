@@ -14,6 +14,8 @@ export default defineConfig({
 				runes: ({ filename }) =>
 					filename.split(/[/\\]/).includes('node_modules') ? undefined : true
 			},
+			// Must stay under _app/: the backend answers 404 for missing files only there.
+			appDir: '_app/v2',
 			adapter: adapter({ fallback: 'index.html' })
 		})
 	],
